@@ -1,7 +1,6 @@
-import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { z } from "zod";
 import { requireUser } from "@/lib/server/auth";
-import { describeApiError, FALLBACK_BETA, getClient, MODEL } from "@/lib/server/anthropic";
+import { describeApiError, generateJson } from "@/lib/server/gemini";
 import { demoReview } from "@/lib/server/demo";
 import { isDemoMode } from "@/lib/server/mode";
 import { buildReviewSystemPrompt } from "@/lib/server/prompts";
@@ -28,6 +27,28 @@ const ReviewSchema = z.object({
   summary: z.string(),
   answers: z.array(z.object({ good: z.string(), weak: z.string(), better: z.string(), example: z.string() })),
 });
+
+// Shape the model must return (Gemini schema dialect); zod above double-checks it.
+const REVIEW_JSON_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    summary: { type: "STRING" },
+    answers: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          good: { type: "STRING" },
+          weak: { type: "STRING" },
+          better: { type: "STRING" },
+          example: { type: "STRING" },
+        },
+        required: ["good", "weak", "better", "example"],
+      },
+    },
+  },
+  required: ["summary", "answers"],
+};
 
 const EMPTY_SUMMARY =
   "Интервью завершилось до первого ответа, поэтому разбирать пока нечего. Попробуйте пройти его ещё раз.";
@@ -63,42 +84,30 @@ export async function POST(request: Request) {
     .join("\n\n");
 
   try {
-    const response = await getClient().beta.messages.parse(
-      {
-        model: MODEL,
-        max_tokens: 16000,
-        betas: [FALLBACK_BETA],
-        fallbacks: "default",
-        output_config: { effort: "medium", format: betaZodOutputFormat(ReviewSchema) },
-        system: buildReviewSystemPrompt(body.characterId, body.pairs.length),
-        messages: [
-          {
-            role: "user",
-            content: `Позиция: «${cleanPosition(body.position)}». Расшифровка интервью:\n\n${transcript}`,
-          },
-        ],
-      },
-      { signal: request.signal },
-    );
-    console.info(
-      `[review] stop=${response.stop_reason} in=${response.usage.input_tokens} out=${response.usage.output_tokens}`,
-    );
+    const result = await generateJson({
+      system: buildReviewSystemPrompt(body.characterId, body.pairs.length),
+      user: `Позиция: «${cleanPosition(body.position)}». Расшифровка интервью:\n\n${transcript}`,
+      schema: REVIEW_JSON_SCHEMA,
+      maxOutputTokens: 8192,
+      signal: request.signal,
+    });
+    console.info(`[review] finish=${result.finishReason ?? "?"} blocked=${result.blocked}`);
 
-    if (response.stop_reason === "refusal") {
+    if (result.blocked) {
       return jsonError("ИИ не смог подготовить разбор этого интервью. Нажмите «Повторить».", 502);
     }
-    const output = response.parsed_output;
-    if (!output || output.answers.length !== body.pairs.length) {
+    const checked = ReviewSchema.safeParse(result.data);
+    if (!checked.success || checked.data.answers.length !== body.pairs.length) {
       console.error("[review] model output did not match the answers", {
-        stop: response.stop_reason,
+        finish: result.finishReason,
         expected: body.pairs.length,
-        got: output?.answers.length ?? null,
+        got: checked.success ? checked.data.answers.length : null,
       });
       return jsonError("Разбор получился неполным. Нажмите «Повторить».", 502);
     }
-    return Response.json({ review: { ...output, demo: false } satisfies Review });
+    return Response.json({ review: { ...checked.data, demo: false } satisfies Review });
   } catch (error) {
-    console.error("[review] Claude API call failed:", error);
+    console.error("[review] AI call failed:", error);
     return jsonError(describeApiError(error), 502);
   }
 }

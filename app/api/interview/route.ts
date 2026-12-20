@@ -1,8 +1,7 @@
-import type Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
 import { getPersona } from "@/lib/personas";
 import { requireUser } from "@/lib/server/auth";
-import { describeApiError, FALLBACK_BETA, getClient, MODEL } from "@/lib/server/anthropic";
+import { describeApiError, streamReply, type GeminiContent } from "@/lib/server/gemini";
 import { demoReply } from "@/lib/server/demo";
 import { isDemoMode } from "@/lib/server/mode";
 import { buildSystemPrompt, type TurnKind } from "@/lib/server/prompts";
@@ -56,17 +55,14 @@ function resolveTurn(body: InterviewRequest): TurnKind | string {
   return "Интервью уже закончено.";
 }
 
-function toApiMessages(body: InterviewRequest): Anthropic.Beta.BetaMessageParam[] {
+function toApiMessages(body: InterviewRequest): GeminiContent[] {
   const position = cleanPosition(body.position);
-  const result: Anthropic.Beta.BetaMessageParam[] = [
-    { role: "user", content: `Здравствуйте! Я на собеседование на позицию «${position}».` },
-    ...body.messages.map((m) => ({
-      role: m.role === "hr" ? ("assistant" as const) : ("user" as const),
-      content: m.text,
-    })),
+  const result: GeminiContent[] = [
+    { role: "user", text: `Здравствуйте! Я на собеседование на позицию «${position}».` },
+    ...body.messages.map((m) => ({ role: m.role === "hr" ? ("model" as const) : ("user" as const), text: m.text })),
   ];
   if (body.mode === "farewell") {
-    result.push({ role: "user", content: "(Кандидат нажал «Завершить интервью» и уходит со звонка.)" });
+    result.push({ role: "user", text: "(Кандидат нажал «Завершить интервью» и уходит со звонка.)" });
   }
   return result;
 }
@@ -106,39 +102,28 @@ export async function POST(request: Request) {
       const send = (event: InterviewStreamEvent) =>
         controller.enqueue(encoder.encode(JSON.stringify(event) + "\n"));
       try {
-        const apiStream = getClient().beta.messages.stream(
-          {
-            model: MODEL,
-            max_tokens: 1024,
-            // Chat replies are short: no extended thinking, low effort → HR starts answering faster.
-            thinking: { type: "between_tools" },
-            output_config: { effort: "low" },
-            betas: [FALLBACK_BETA],
-            fallbacks: "default",
-            system,
-            messages,
-          },
-          { signal: request.signal },
-        );
+        let received = false;
+        let finishReason: string | undefined;
+        let blocked = false;
 
-        for await (const event of apiStream) {
-          if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
-            send({ t: "delta", text: event.delta.text });
+        for await (const piece of streamReply({ system, contents: messages, maxOutputTokens: 2048, signal: request.signal })) {
+          if (piece.text) {
+            received = true;
+            send({ t: "delta", text: piece.text });
           }
+          if (piece.finishReason) finishReason = piece.finishReason;
+          if (piece.blockReason) blocked = true;
         }
 
-        const final = await apiStream.finalMessage();
-        console.info(
-          `[interview] turn=${turn.kind} stop=${final.stop_reason} in=${final.usage.input_tokens} out=${final.usage.output_tokens}`,
-        );
-        if (final.stop_reason === "refusal") {
+        console.info(`[interview] turn=${turn.kind} finish=${finishReason ?? "?"} blocked=${blocked}`);
+        if (blocked || !received) {
           send({ t: "error", message: "HR не смог ответить на это сообщение. Попробуйте сформулировать иначе." });
         } else {
           send({ t: "done", final: isFinal });
         }
       } catch (error) {
         if (request.signal.aborted) return;
-        console.error("[interview] Claude API call failed:", error);
+        console.error("[interview] AI call failed:", error);
         send({ t: "error", message: describeApiError(error) });
       } finally {
         try {
